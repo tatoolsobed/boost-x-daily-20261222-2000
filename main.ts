@@ -1,74 +1,112 @@
-// Entry program for the boost-x-daily bounty.
-//
-// The job here is deliberately small: take the POSTS.json that sits in
-// the bot directory, make sure it lists between one and four distinct
-// X post addresses, then hand the exact same bytes to the output
-// directory so the grader sees precisely what was submitted.
+// Relay the declared boost posts into the grader output folder.
+// The manifest is validated before anything is written, and the copy
+// that lands in the output keeps the manifest bytes exactly as found.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const botDir = process.env.MAKEFUN_BOT_DIR || "/bot";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const SOURCE_DIR = process.env.MAKEFUN_BOT_DIR ?? "/bot";
+const TARGET_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const MANIFEST_NAME = "POSTS.json";
 
-// Every failure leaves through this door: one clear line on stderr
-// with a fixed prefix, then a non-zero exit for the caller.
-function fail(message) {
-  console.error(`main.ts: ${message}`);
+function halt(reason: string): never {
+  process.stderr.write(`main.ts: ${reason}\n`);
   process.exit(1);
 }
 
-// A post address is an https link to x.com (twitter.com also counts)
-// with a handle segment and a numeric status id at the end.
-const POST_PATTERN =
-  /^https:\/\/(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,15})\/status\/(\d+)\/?$/;
-
-function statusIdOf(address) {
+// Pull the numeric status id out of an X post address, or return null
+// when the address is not a well-formed post link.
+function statusIdOf(address: unknown): string | null {
   if (typeof address !== "string") return null;
-  const match = POST_PATTERN.exec(address.trim());
-  return match ? match[2] : null;
+  let parsed: URL;
+  try {
+    parsed = new URL(address);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowedHosts = new Set([
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+  ]);
+  if (!allowedHosts.has(host)) return null;
+
+  const segments = parsed.pathname.split("/").filter((part) => part !== "");
+  // Shape A: /<user>/status/<id>   Shape B: /i/web/status/<id>
+  let candidate: string | undefined;
+  if (segments.length === 3 && segments[1] === "status") {
+    candidate = segments[2];
+  } else if (
+    segments.length === 4 &&
+    segments[0] === "i" &&
+    segments[1] === "web" &&
+    segments[2] === "status"
+  ) {
+    candidate = segments[3];
+  } else {
+    return null;
+  }
+  return /^[0-9]+$/.test(candidate) ? candidate : null;
 }
 
-function readInput() {
-  const inputPath = join(botDir, "POSTS.json");
-  let raw;
+function loadManifest(): Buffer {
+  const manifestPath = join(SOURCE_DIR, MANIFEST_NAME);
   try {
-    raw = readFileSync(inputPath);
+    return readFileSync(manifestPath);
   } catch {
-    fail(`cannot read POSTS.json in ${botDir}`);
+    halt(`cannot read ${MANIFEST_NAME} from ${SOURCE_DIR}`);
   }
-  if (raw.length === 0 || raw.toString("utf8").trim().length === 0) {
-    fail("POSTS.json is empty");
-  }
-  return raw;
 }
 
-function validate(raw) {
-  let parsed;
+function validateManifest(raw: Buffer): void {
+  if (raw.length === 0) {
+    halt(`${MANIFEST_NAME} is empty`);
+  }
+  let decoded: unknown;
   try {
-    parsed = JSON.parse(raw.toString("utf8"));
+    decoded = JSON.parse(raw.toString("utf8"));
   } catch {
-    fail("POSTS.json is not valid JSON");
+    halt(`${MANIFEST_NAME} is not valid JSON`);
   }
-  const posts = parsed && parsed.posts;
-  if (!Array.isArray(posts) || posts.length < 1 || posts.length > 4) {
-    fail("POSTS.json must contain a posts array with 1 to 4 entries");
+  if (decoded === null || typeof decoded !== "object" || Array.isArray(decoded)) {
+    halt(`${MANIFEST_NAME} must contain a JSON object`);
   }
-  const seen = new Set();
+  const posts = (decoded as Record<string, unknown>).posts;
+  if (!Array.isArray(posts)) {
+    halt(`${MANIFEST_NAME} must carry a "posts" array`);
+  }
+  if (posts.length < 1 || posts.length > 4) {
+    halt(`"posts" must list between 1 and 4 post URLs, found ${posts.length}`);
+  }
+  const seenIds = new Set<string>();
   for (const entry of posts) {
     const id = statusIdOf(entry);
     if (id === null) {
-      fail(`not a valid X post address: ${String(entry)}`);
+      halt(`not a valid X post URL: ${JSON.stringify(entry)}`);
     }
-    if (seen.has(id)) {
-      fail(`duplicate status id: ${id}`);
+    if (seenIds.has(id)) {
+      halt(`duplicate status id in "posts": ${id}`);
     }
-    seen.add(id);
+    seenIds.add(id);
   }
 }
 
-const raw = readInput();
-validate(raw);
-mkdirSync(outputDir, { recursive: true });
-writeFileSync(join(outputDir, "POSTS.json"), raw);
-console.log("main.ts: POSTS.json validated and copied to output");
+function relayManifest(raw: Buffer): void {
+  try {
+    mkdirSync(TARGET_DIR, { recursive: true });
+    writeFileSync(join(TARGET_DIR, MANIFEST_NAME), raw);
+  } catch {
+    halt(`cannot write ${MANIFEST_NAME} into ${TARGET_DIR}`);
+  }
+}
+
+const manifestBytes = loadManifest();
+validateManifest(manifestBytes);
+relayManifest(manifestBytes);
